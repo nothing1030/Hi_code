@@ -1,0 +1,238 @@
+
+name: Qwen3 8B Mobile AI Server
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen3-mobile-server
+  cancel-in-progress: false
+
+jobs:
+  ollama:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      # --------------------------------
+      # 1. CHECK HARDWARE
+      # --------------------------------
+      - name: Check Server Hardware
+        run: |
+          echo "===== CPU ====="
+          lscpu
+
+          echo "===== RAM ====="
+          free -h
+
+          echo "===== DISK ====="
+          df -h /
+
+          echo "===== GPU ====="
+          lspci | grep -Ei 'vga|3d|display' || true
+
+      # --------------------------------
+      # 2. INSTALL OLLAMA
+      # --------------------------------
+      - name: Install Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+
+          ollama --version
+
+      # --------------------------------
+      # 3. START OLLAMA SERVER
+      # --------------------------------
+      - name: Start Ollama
+        run: |
+          OLLAMA_HOST=127.0.0.1:11434 \
+          OLLAMA_KEEP_ALIVE=-1 \
+          ollama serve > ollama.log 2>&1 &
+
+          echo $! > ollama.pid
+
+          READY=0
+
+          for i in $(seq 1 60); do
+            if curl -fsS \
+              http://127.0.0.1:11434/api/tags \
+              >/dev/null; then
+              READY=1
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            cat ollama.log
+            exit 1
+          fi
+
+          echo "OLLAMA ONLINE"
+
+      # --------------------------------
+      # 4. DOWNLOAD QWEN3 8B
+      # --------------------------------
+      - name: Download Qwen3 8B
+        run: |
+          echo "Downloading Qwen3 8B..."
+
+          ollama pull qwen3:8b
+
+          echo "Download completed"
+
+          ollama list
+
+      # --------------------------------
+      # 5. TEST MODEL
+      # --------------------------------
+      - name: Test Qwen3
+        run: |
+          ollama run qwen3:8b \
+            "สวัสดี แนะนำตัวเองหน่อย"
+
+      # --------------------------------
+      # 6. INSTALL CLOUDFLARED
+      # --------------------------------
+      - name: Install Cloudflare Tunnel
+        run: |
+          curl -fL \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
+            -o cloudflared.deb
+
+          sudo dpkg -i cloudflared.deb
+
+          cloudflared --version
+
+      # --------------------------------
+      # 7. START TUNNEL
+      # --------------------------------
+      - name: Start Secure Tunnel
+        run: |
+          cloudflared tunnel \
+            --no-autoupdate \
+            --url http://127.0.0.1:11434 \
+            > tunnel.log 2>&1 &
+
+          echo $! > tunnel.pid
+
+          URL=""
+
+          for i in $(seq 1 60); do
+            URL=$(grep -Eo \
+              'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' \
+              tunnel.log | head -n 1 || true)
+
+            if [ -n "$URL" ]; then
+              break
+            fi
+
+            sleep 3
+          done
+
+          if [ -z "$URL" ]; then
+            echo "Tunnel failed"
+            cat tunnel.log
+            exit 1
+          fi
+
+          echo "OLLAMA_URL=$URL" >> "$GITHUB_ENV"
+
+          echo "Tunnel created"
+
+      # --------------------------------
+      # 8. TEST API
+      # --------------------------------
+      - name: Test Public API
+        run: |
+          READY=0
+
+          for i in $(seq 1 30); do
+            if curl -fsS \
+              "$OLLAMA_URL/api/tags" \
+              -o models.json; then
+              READY=1
+              break
+            fi
+
+            sleep 5
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            cat tunnel.log
+            exit 1
+          fi
+
+          cat models.json
+
+      # --------------------------------
+      # 9. DISPLAY CONNECTION INFO
+      # --------------------------------
+      - name: Display Server Information
+        run: |
+          echo ""
+          echo "================================"
+          echo "      QWEN3 MOBILE AI SERVER"
+          echo "================================"
+          echo "STATUS: ONLINE"
+          echo "MODEL: Qwen3 8B"
+          echo "MODEL ID: qwen3:8b"
+          echo ""
+          echo "SERVER URL:"
+          echo "$OLLAMA_URL"
+          echo ""
+          echo "CHAT API:"
+          echo "$OLLAMA_URL/api/chat"
+          echo ""
+          echo "TAGS API:"
+          echo "$OLLAMA_URL/api/tags"
+          echo "================================"
+
+      # --------------------------------
+      # 10. KEEP SERVER ALIVE
+      # --------------------------------
+      - name: Monitor Server
+        run: |
+          echo "Monitoring Ollama and Tunnel..."
+
+          while true; do
+
+            if ! curl -fsS \
+              http://127.0.0.1:11434/api/tags \
+              >/dev/null; then
+
+              echo "Ollama is offline"
+              cat ollama.log
+              exit 1
+            fi
+
+            if ! kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
+              echo "Tunnel is offline"
+              cat tunnel.log
+              exit 1
+            fi
+
+            echo "Ollama ONLINE"
+            echo "Tunnel ONLINE"
+
+            sleep 60
+          done
+
+      # --------------------------------
+      # 11. SAVE ERROR LOGS
+      # --------------------------------
+      - name: Upload Diagnostic Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen3-server-logs
+          path: |
+            ollama.log
+            tunnel.log
+          if-no-files-found: ignore
+          retention-days: 1
+          
