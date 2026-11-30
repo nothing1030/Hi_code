@@ -1,0 +1,87 @@
+
+name: Deploy Ollama Cloud
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ollama-cloud
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Setup SSH
+        env:
+          SSH_KEY: ${{ secrets.CLOUD_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.CLOUD_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Deploy Ollama
+        env:
+          HOST: ${{ secrets.CLOUD_HOST }}
+          USER: ${{ secrets.CLOUD_USER }}
+          PORT: ${{ secrets.CLOUD_PORT || '22' }}
+        run: |
+          ssh -i ~/.ssh/id_ed25519 \
+            -p "$PORT" \
+            "$USER@$HOST" 'bash -s' <<'REMOTE'
+
+          set -e
+
+          mkdir -p ~/ollama-cloud
+          cd ~/ollama-cloud
+
+          cat > compose.yaml <<'EOF'
+          services:
+            ollama:
+              image: ollama/ollama:latest
+              container_name: ollama
+              restart: unless-stopped
+              ports:
+                - "127.0.0.1:11434:11434"
+              environment:
+                OLLAMA_HOST: "0.0.0.0:11434"
+                OLLAMA_KEEP_ALIVE: "-1"
+              volumes:
+                - ollama_data:/root/.ollama
+
+          volumes:
+            ollama_data:
+          EOF
+
+          docker compose up -d
+
+          echo "Waiting for Ollama..."
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null; then
+              break
+            fi
+            sleep 5
+          done
+
+          curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+
+          echo "Downloading Gemma 3 4B..."
+          docker exec ollama ollama pull gemma3:4b
+
+          echo "Loading model..."
+
+          curl -fsS http://127.0.0.1:11434/api/generate \
+            -H "Content-Type: application/json" \
+            -d '{"model":"gemma3:4b","keep_alive":-1}' \
+            >/dev/null
+
+          echo "Deployment successful!"
+          docker exec ollama ollama list
+
+          REMOTE
+          
