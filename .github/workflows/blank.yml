@@ -1,0 +1,118 @@
+name: Ollama Qwen3 8B Mobile Server
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ollama:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Install Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama Server
+        run: |
+          OLLAMA_HOST=127.0.0.1:11434 \
+          OLLAMA_KEEP_ALIVE=-1 \
+          ollama serve > ollama.log 2>&1 &
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags; then
+              break
+            fi
+            sleep 2
+          done
+
+          curl -fsS http://127.0.0.1:11434/api/tags
+
+      - name: Download Qwen3 8B
+        run: |
+          ollama pull qwen3:8b
+          ollama list
+
+      - name: Install Cloudflare Tunnel
+        run: |
+          curl -L \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
+            -o cloudflared.deb
+
+          sudo dpkg -i cloudflared.deb
+
+          cloudflared --version
+
+      - name: Start Public Tunnel
+        run: |
+          cloudflared tunnel \
+            --no-autoupdate \
+            --url http://127.0.0.1:11434 \
+            --http-host-header localhost:11434 \
+            > tunnel.log 2>&1 &
+
+          for i in $(seq 1 60); do
+            URL=$(grep -Eo \
+              'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' \
+              tunnel.log | head -n 1 || true)
+
+            if [ -n "$URL" ]; then
+              echo "OLLAMA_URL=$URL" >> "$GITHUB_ENV"
+              break
+            fi
+
+            sleep 3
+          done
+
+          if [ -z "${URL:-}" ]; then
+            cat tunnel.log
+            echo "Tunnel failed"
+            exit 1
+          fi
+
+      - name: Test Mobile API
+        run: |
+          echo "Testing public API..."
+
+          for i in $(seq 1 30); do
+            if curl -fsS "$OLLAMA_URL/api/tags"; then
+              echo "API ONLINE"
+              break
+            fi
+            sleep 5
+          done
+
+          curl -fsS "$OLLAMA_URL/api/tags" >/dev/null
+
+      - name: Display Connection Information
+        run: |
+          echo "================================"
+          echo "       OLLAMA SERVER"
+          echo "================================"
+          echo "STATUS: ONLINE"
+          echo "MODEL: qwen3:8b"
+          echo "MODEL ID: qwen3:8b"
+          echo "SERVER URL: $OLLAMA_URL"
+          echo "API: $OLLAMA_URL/api/chat"
+          echo "================================"
+
+      - name: Keep Server Alive
+        run: |
+          while true; do
+            if ! curl -fsS \
+              http://127.0.0.1:11434/api/tags >/dev/null; then
+              echo "Ollama stopped"
+              cat ollama.log
+              exit 1
+            fi
+
+            if ! kill -0 "$(pgrep -f 'cloudflared tunnel' | head -n 1)" 2>/dev/null; then
+              echo "Tunnel stopped"
+              exit 1
+            fi
+
+            sleep 60
+          done
